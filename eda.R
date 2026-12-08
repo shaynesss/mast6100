@@ -134,6 +134,142 @@ comparison <- data.frame(
 )
 knitr::kable(comparison)
 
+# =====================================================================
+# EXPLORATORY DATA ANALYSIS
+# Test assumptions for a candidate model
+# =====================================================================
+
+library(ggplot2)
+
+# Class balance
+ggplot(train_set, aes(x = decision)) +
+  geom_bar(fill = "royalblue") +
+  labs(title = "Class balance", x = NULL, y = "Applicants")
+
+# =====================================================================
+# Identifying if class differs on the main continuous predictors
+cont_pred <- data.frame(stack(train_set[c("BMI", "Ins_Age", "Wt", "Ht")]),
+                        decision = rep(train_set$decision, 4))
+
+ggplot(cont_pred, aes(x = decision, y = values)) +
+  geom_boxplot(fill = "royalblue") +
+  facet_wrap(~ ind, scales = "free") +
+  labs(title = "Continuous predictors by decision", x = NULL, y = NULL)
+
+# Referred applicants are 
+# older (median age 0.51 vs 0.40)
+# heavier (Wt 0.32 vs 0.28) 
+# higher-BMI (0.50 vs 0.44)
+# Height shows no difference (0.71 in both)
+
+# =====================================================================
+# Identifying linearity in refer rates across tenths of each variable
+refer_rate_decile <- function(var) {
+  bins <- cut(train_set[[var]], unique(quantile(train_set[[var]], 0:10 / 10)),
+              include.lowest = TRUE, labels = FALSE)
+  data.frame(variable = var,
+             decile = sort(unique(bins)),
+             refer_rate = as.numeric(tapply(train_set$decision == "refer", bins, mean)))
+}
+rates <- do.call(rbind, lapply(c("BMI", "Ins_Age", "Wt", "Product_Info_4"), refer_rate_decile))
+
+ggplot(rates, aes(x = decile, y = refer_rate)) +
+  geom_line() + geom_point() +
+  facet_wrap(~ variable) +
+  labs(title = "Refer rate across deciles", x = "Decile (low to high)", y = "Share referred")
+
+# Refer rates across deciles
+# Age rises roughly linearly (16% -> 43%)
+# BMI and weight flat-ish to the 8th decile (~25%) then a jump to ~52%.
+# a linear term underestimates risk at the top, motivating a quadratic BMI term in the models
+# Product_Info_4 lowers referral (35% -> 15%) and flattens from decile 5
+
+# =====================================================================
+# Correlation between continuous predictors 
+cont_cols <- c("Product_Info_4", 
+               "Ins_Age", 
+               "Ht", 
+               "Wt", 
+               "BMI",
+               "Employment_Info_1", 
+               "Employment_Info_4")
+round(cor(train_set[cont_cols]), 2)
+
+# Wt-BMI 0.85 and Ht-Wt 0.61. BMI is computed from height and weight
+# besides these the predictors are mostly independent of each other
+
+# =====================================================================
+# Does BMI's effect depend on age? 
+bmi_bin <- cut(train_set$BMI, quantile(train_set$BMI, 0:5 / 5), include.lowest = TRUE, labels = FALSE)
+age_grp <- ifelse(train_set$Ins_Age > median(train_set$Ins_Age), "older", "younger")
+
+inter <- as.data.frame(as.table(tapply(train_set$decision == "refer", list(bmi_bin, age_grp), mean)))
+
+names(inter) <- c("bmi_quintile", "age_group", "refer_rate")
+
+ggplot(inter, aes(x = bmi_quintile, y = refer_rate, colour = age_group, group = age_group)) +
+  geom_line() + geom_point() +
+  labs(title = "Refer rate by BMI, split by age", x = "BMI quintile", y = "Share referred")
+
+# Older applicants are referred more at every BMI level (22% vs 11% at the lowest quintile). 
+# (45% vs 39%) where at very high BMI, age matters less.
+
+# =====================================================================
+# Which medical keywords differ most between refer and approve?
+key_w <- grep("^Medical_Keyword", names(train_set), value = TRUE)
+key_w_table <- data.frame(
+  refer   = colMeans(train_set[train_set$decision == "refer", key_w]),
+  approve = colMeans(train_set[train_set$decision == "approve", key_w])
+)
+key_w_table$difference <- key_w_table$refer - key_w_table$approve
+key_w_table$times_more_common <- key_w_table$refer / key_w_table$approve
+
+# Top 10 by size of difference
+round(head(key_w_table[order(abs(key_w_table$difference), decreasing = TRUE), ], 10), 3)
+
+# Every top-10 keyword is more common among referred applicants
+# each acts as a risk warning sign does not point towards lower risk
+# keyword 3 is the sharpest signal at 16.5% vs 2.3% (~7x)
+# so although rare it strongly suggests referral
+
+# =====================================================================
+# Which medical history variables differ most between refer and approve?
+med_h_cols <- grep("^Medical_History_", cat_cols, value = TRUE)
+med_h_table <- do.call(rbind, lapply(med_h_cols, function(col) {
+  normal  <- names(which.max(table(train_set[[col]])))
+  flagged <- train_set[[col]] != normal
+  data.frame(refer   = mean(flagged[train_set$decision == "refer"]),
+             approve = mean(flagged[train_set$decision == "approve"]),
+             row.names = col)
+}))
+med_h_table$difference <- med_h_table$refer - med_h_table$approve
+med_h_table$times_more_common <- med_h_table$refer / med_h_table$approve
+
+# Top 10 by size of difference
+round(head(med_h_table[order(abs(med_h_table$difference), decreasing = TRUE), ], 10), 3)
+
+# Every top-10 variable's flagged groups are more common among referred applicants
+# each acts as a risk warning sign
+# Medical_History_23 has the largest gap 45% of referred vs 21% of approved
+
+# =====================================================================
+# Which non-medical categorical variables differ most between refer and approve?
+other_cols <- setdiff(cat_cols, med_h_cols)
+other_table <- do.call(rbind, lapply(other_cols, function(col) {
+  normal  <- names(which.max(table(train_set[[col]])))
+  flagged <- train_set[[col]] != normal
+  data.frame(refer   = mean(flagged[train_set$decision == "refer"]),
+             approve = mean(flagged[train_set$decision == "approve"]),
+             row.names = col)
+}))
+other_table$difference <- other_table$refer - other_table$approve
+other_table$times_more_common <- other_table$refer / other_table$approve
+
+# Top 10 by size of difference
+round(head(other_table[order(abs(other_table$difference), decreasing = TRUE), ], 10), 3)
+
+# Non-medical categoricals carry weaker signal than the medical block
+
 
 
     
